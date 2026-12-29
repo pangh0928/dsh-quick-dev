@@ -1,0 +1,50 @@
+{
+  "name": "dsh-quick-dev",
+  "version": "1.0.0",
+  "description": "从 DSH 当前会话工作区发现开发服务，启动、重启、停止并查看日志。Discover and run local development services from the current DSH workspace.",
+  "type": "module",
+  "license": "MIT",
+  "author": "pangh0928",
+  "engines": {
+    "dsh": ">=0.4.0-rc.1"
+  },
+  "keywords": [
+    "dsh-plugin",
+    "workspace",
+    "dev-server",
+    "npm",
+    "monorepo"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "host/*.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-session-panel"
+      ]
+    }
+  }
+}

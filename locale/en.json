@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Quick Dev",
+    "description": "Discover workspace projects, start or restart development servers, inspect logs and open local URLs. Supports npm, pnpm, Yarn, Bun and more."
+  }
+}
