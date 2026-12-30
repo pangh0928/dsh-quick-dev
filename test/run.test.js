@@ -32,8 +32,8 @@ test('nested package managers and hooks, filtering, invalid manifests and revali
   assert.equal(projects.length, 4)
   assert.equal(errors.length, 1)
   assert.deepEqual(projects[0].tasks.map(x => x.label), ['dev', 'start:dev', 'build'])
+  assert.deepEqual(projects[0].tasks.map(x => x.remember), [true, true, false])
   assert.match(projects[0].tasks[0].preview, /predev: echo API_KEY=\*\*\*/)
-  assert.equal(projects[0].tasks.at(-1).remember, false)
   const first = dir => projects.find(p => p.dir === dir).tasks[0]
   assert.equal(first('apps/web').command, 'pnpm run debug')
   assert.equal(first('apps/api').program, 'yarn')
@@ -58,11 +58,23 @@ test('language conventions and loopback links', async t => {
   await put('gradle/gradlew.bat', '@echo off')
   const { projects } = await discover(root, { platform: 'win32' })
   assert.deepEqual(projects.map(p => p.tasks[0].command).sort(),
-    ['python manage.py runserver', 'cargo run', 'go run .', 'dotnet run --project ./App.csproj',
+    ['python manage.py runserver', 'cargo run', 'go run .',
       'mvn spring-boot:run', '.\\gradlew.bat bootRun'].sort())
   assert.deepEqual(localLinks('http://0.0.0.0:8080/app?token=secret https://server:9000/ http://user@localhost:8888/ http://localhost:8080/app'),
     ['http://localhost:8080/app'])
   await assert.rejects(launchArgs({ resolveExecutable: async () => { throw Error() } }, { program: 'mvn' }), /missing/)
+})
+
+test('C, C++ and C# projects and direct toolchain scripts are excluded in a mixed repository', async t => {
+  const { root, put } = await fixture(t)
+  await put('native/main.c', 'int main(){}')
+  await put('native/main.cpp', 'int main(){}')
+  await put('native/CMakeLists.txt', 'project(native)')
+  await put('App.csproj', '<OutputType>Exe</OutputType>')
+  await put('package.json', { scripts: { dev: 'vite', start: 'dotnet run', cpp: 'g++ main.cpp',
+    api: 'node server.js', preapi: 'cmake --build .', c: 'gcc main.c', web: 'node web.js' } })
+  const { projects } = await discover(root)
+  assert.deepEqual(projects.map(p => p.tasks.map(task => task.label)), [['dev', 'web']])
 })
 
 function harness(root) {
@@ -147,6 +159,53 @@ test('host validates ownership, scope and script, controls only its current run'
   ctx.workingDirectory.host = () => ({ id: 'remote' })
   assert.equal((await api('scan')).error, 'remote')
   await dispose()
+})
+
+test('console retains the beginning and a bounded recent window, scoped by run and view', async t => {
+  const { root, put } = await fixture(t)
+  await put('package.json', { scripts: { dev: 'node app.js' } })
+  const { api, handles, dispose } = harness(root)
+  t.after(dispose)
+  const scan = await api('scan')
+  const id = scan.projects[0].tasks[0].id
+  const input = { id, confirmed: id, workspace: scan.workspace }
+  const { run } = (await api('start', input)).jobs[0]
+  const read = extra => api('logs', { id, run, detail: true, ...extra })
+  const { stdout, stderr } = handles[0]
+  stdout.write('INFO init\r\nTOKEN=secret123\n')
+  stdout.write('a'.repeat(70000))
+  const first = await read()
+  const preview = await api('logs', { id, run })
+  assert.equal(preview.cursor, first.cursor)
+  assert.equal(preview.log.length, 32 * 1024)
+  assert.equal(first.truncated, false)
+  assert.match(first.log, /^INFO init\nTOKEN=\*\*\*\n/)
+  const midSecret = await read({ after: 'INFO init\nTOKEN=sec'.length })
+  assert.doesNotMatch(midSecret.log + midSecret.startup, /ret123/)
+  assert.equal(first.log.endsWith('a'.repeat(70000)), true)
+  assert.ok((await read({ cursor: first.cursor })).unchanged)
+  assert.equal((await read({ session: 'other' })).error, 'changed')
+  assert.equal((await read({ after: -1 })).status, 400)
+  assert.equal((await read({ cursor: '100' })).status, 400)
+  assert.equal((await read({ detail: {} })).status, 400)
+  stdout.write('discarded\n' + 'b'.repeat(300000))
+  stderr.write('\nERROR service\n  at run()\npassword=hunter2\n')
+  const rotated = await read({ cursor: first.cursor })
+  assert.equal(rotated.truncated, true)
+  assert.equal(rotated.startup, first.startup)
+  assert.match(rotated.startup, /^INFO init/)
+  assert.ok(rotated.log.length <= 256 * 1024)
+  assert.doesNotMatch(rotated.log + rotated.startup, /secret123|hunter2|discarded/)
+  assert.match(rotated.log, /ERROR service\n  at run\(\)/)
+  assert.equal((await read({ after: rotated.cursor })).log, '')
+  stdout.write('after clearing\n')
+  const cleared = await read({ after: rotated.cursor })
+  assert.equal(cleared.log, 'after clearing\n')
+  assert.equal(cleared.truncated, false)
+  assert.match((await read()).log, /ERROR service/)
+  const next = (await api('restart', { ...input, run })).jobs[0]
+  assert.equal((await read()).error, 'changed')
+  assert.equal((await read({ run: next.run })).log, '')
 })
 
 test('detached session follows workspace changes and releases the handle', async t => {

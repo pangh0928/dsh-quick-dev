@@ -25,7 +25,23 @@ window.__ModuleLoader__.load({
       done: ['已结束', 'Finished'], failed: ['启动或运行失败', 'Failed'],
     }
     const trusted = new Set()
+    const isTrusted = (session, task) => task.remember && trusted.has(session + ':' + task.id)
+    // The launcher, sidebar and log windows share this page's session-scoped trust.
+    async function runService(session, action, task, job, workspace) {
+      const id = task?.id ?? job.id
+      const result = await request(session, action, {
+        id, run: job?.run, ...(action === 'stop' ? {} : { workspace, confirmed: id }),
+      })
+      if (action !== 'stop' && task?.remember) trusted.add(session + ':' + id)
+      return result
+    }
     const changes = new EventTarget()
+    let theme
+    const subscribeTheme = listener => {
+      changes.addEventListener('scheme', listener)
+      return () => changes.removeEventListener('scheme', listener)
+    }
+    const useScheme = () => React.useSyncExternalStore(subscribeTheme, () => theme.getTheme().active.colorScheme)
     const active = j => j && ['running', 'stopping', 'stopFailed'].includes(j.state)
     async function request(session, action, extra) {
       const response = await fetch('api/quick-dev', {
@@ -65,6 +81,8 @@ window.__ModuleLoader__.load({
     .dqd button:disabled{opacity:.55;cursor:wait}
     .dqd .script{font:11px/1.55 ui-monospace,Consolas,monospace;white-space:pre-wrap;overflow-wrap:anywhere;margin:0}
     .dqd .log{max-height:240px;background:#10191e;color:#dcf7ed;padding:10px;border-radius:8px;overflow:auto;user-select:text}
+    .dqd .log.light{background:#f4f7fa;color:#233244}
+    .dqd .log .stream-line{display:inline-block;vertical-align:top;max-width:100%}
     .dqd .note{padding:8px 10px;background:#9c822011;border-radius:8px;overflow-wrap:anywhere}
     .dqd .dot{width:7px;height:7px;flex:none;border-radius:50%;background:var(--green)}
     .dqd .line{border-top:1px solid var(--border);padding-top:7px}
@@ -79,10 +97,50 @@ window.__ModuleLoader__.load({
       return h('button', { type: 'button', className: cls, onClick, disabled, title, 'aria-label': title }, label)
     }
 
+    // Animate only newly appended lines. Keep the actual text available for
+    // selection, search and export from the moment the response arrives.
+    function useReveal(box, data, enabled, level = '') {
+      const previous = useRef()
+      React.useLayoutEffect(() => {
+        const last = previous.current
+        previous.current = data
+        const el = box.current
+        if (!enabled || last?.log == null || !data.log || !el || data === last ||
+          el.ownerDocument.defaultView.matchMedia('(prefers-reduced-motion: reduce)').matches) return
+        const size = data.cursor - last.cursor
+        let added
+        if (size > 0) added = data.log.slice(-size)
+        else if (data.log.startsWith(last.log)) added = data.log.slice(last.log.length)
+        else return
+        if (!added.trim()) return
+        // Bound the effect to the newest lines even when a build dumps a large batch.
+        const count = Math.min(8, level ? rowsOf(added, level, '').rows.filter(row => row.line).length
+          : added.split('\n').filter(Boolean).length)
+        if (!count) return
+        const lines = Array.from(el.querySelectorAll('.stream-line')).slice(-count)
+        lines.forEach((line, i) => {
+          line.animate([
+            { clipPath: 'inset(0 100% 0 0)', opacity: .6 },
+            { clipPath: 'inset(0 0% 0 0)', opacity: 1 },
+          ], { duration: Math.min(430, 160 + line.textContent.length * 3), delay: i * 32, fill: 'backwards', easing: 'ease-out' })
+        })
+      }, [data, enabled, level])
+    }
+
+    function previewLines(text) {
+      // Only the end of a long preview needs individual animation targets.
+      let split = text.length
+      for (let i = 0; i < 9 && split > 0; i++) split = text.lastIndexOf('\n', split - 1)
+      const prefix = Math.max(0, split + 1)
+      return [text.slice(0, prefix), text.slice(prefix).split('\n').map((line, i) =>
+        h(React.Fragment, { key: i }, i ? '\n' : '', line && h('span', { className: 'stream-line' }, line)))]
+    }
+
     function Logs({ session, job }) {
       const [data, set] = useState({})
       const box = useRef(null)
       const follow = useRef(true)
+      useReveal(box, data, follow.current)
       useEffect(() => {
         let alive = true, timer
         async function load() {
@@ -101,11 +159,11 @@ window.__ModuleLoader__.load({
         const node = box.current
         if (follow.current && node) node.scrollTop = node.scrollHeight
       }, [data.log])
-      return h('pre', { className: 'log script', ref: box, tabIndex: 0,
+      return h('pre', { className: 'log script ' + useScheme(), ref: box, tabIndex: 0,
         onScroll: e => {
           const n = e.currentTarget
           follow.current = n.scrollHeight - n.scrollTop - n.clientHeight < 24
-        } }, data.truncated ? '…\n' : '', data.log || tr('暂无输出', 'No output yet'))
+        } }, data.truncated ? '…\n' : '', data.log ? previewLines(data.log) : tr('暂无输出', 'No output yet'))
     }
 
     function Confirm({ task, project, root, submit, cancel, busy }) {
@@ -117,10 +175,473 @@ window.__ModuleLoader__.load({
         h('pre', { className: 'script', style: { marginBlock: 6 } }, task.command,
           task.preview && '\n' + task.preview, task.shortened ? '\n…' : ''),
         h('div', { className: 'mute' }, tr('仅运行你信任的项目。脚本、依赖和构建工具会使用本机权限。', 'Only run trusted projects. Scripts and build tools run locally with your permissions.')),
-        task.remember ? h('div', { className: 'mute' }, tr('本次会话内，同一启动项可直接重跑。', 'This entry can run again in this session.')) : null,
+        task.remember ? h('div', { className: 'mute' }, tr('当前页面刷新前，本会话内可直接重跑同一启动项。', 'Run this entry again in this session without a prompt until the page reloads.')) : null,
         h('div', { className: 'row', style: { justifyContent: 'flex-end', marginTop: 8 } },
           button(tr('取消', 'Cancel'), cancel, '', busy),
           button(tr('确认启动', 'Run now'), submit, 'start', busy)))
+    }
+
+    const consoleCss = `
+    dialog.qdc { box-sizing:border-box;position:fixed;inset:0;margin:auto;padding:0;border:1px solid #8795a655;
+      width:88vw;height:85vh;max-width:none;max-height:none;border-radius:14px;box-shadow:0 18px 76px #0004;overflow:hidden }
+    dialog.qdc::backdrop { background:#0b14226b }
+    dialog.qdc.full { width:100vw;height:100vh;border:0;border-radius:0 }
+    dialog.qdc.float { z-index:2147483600;inset:10vh 4vw auto auto;margin:0;width:min(1040px,86vw);height:76vh;
+      min-width:min(440px,96vw);min-height:min(380px,94vh);max-width:100vw;max-height:100vh;resize:both }
+    .qdc.float .handle { cursor:move;touch-action:none;user-select:none }
+    .qdc.float .foot { padding-right:22px }
+    .qdc-body { color-scheme:dark;display:flex;flex-direction:column;height:100%;background:var(--paper);color:#e0e7ef;
+      container-type:inline-size;--paper:#10161e;--bar:#18212e;--secondary:#141c27;--control:#202c3b;--edge:#354357;
+      --hover:#304057;--error:#ff9296;--warn:#ffca75;--info:#84dfb1;--debug:#aebfd6;--note:#3c3021;
+      font:13px/1.55 system-ui,"Microsoft YaHei",sans-serif;text-align:left;--line:#293444;--dim:#9eafc4;--accent:#6fe3bf }
+    .qdc-body.light {color-scheme:light;color:#1a293c;--paper:#fff;--bar:#f6f8fb;--secondary:#fcfdff;--control:#fff;
+      --edge:#cdd6e1;--hover:#e7eef6;--error:#b52232;--warn:#924b04;--info:#087150;--debug:#53647b;--note:#fff3db;
+      --line:#dce4ec;--dim:#56667b;--accent:#007358}
+    .qdc-body.popped {height:100dvh}
+    .qdc-body * { box-sizing:border-box }
+    .qdc-body .bar {display:flex;flex-flow:row nowrap;flex:none;align-items:center;gap:7px;padding:10px 16px;
+      white-space:nowrap;overflow-x:auto;scrollbar-width:thin;background:var(--bar);border-bottom:1px solid var(--line)}
+    .qdc-body .bar > :not(.grow):not(input) {flex:none}
+    .qdc-body .tabs {padding:0 16px;gap:12px;background:var(--secondary)}
+    .qdc-body .grow { flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
+    .qdc-body .dim { color:var(--dim);font-size:12px }
+    .qdc-body button,.qdc-body a,.qdc-body input,.qdc-body select {
+      background:var(--control);color:inherit;font:inherit;border:1px solid var(--edge);border-radius:6px;
+      padding:5px 10px;text-decoration:none;cursor:pointer;white-space:nowrap;line-height:19px }
+    .qdc-body input[type=search] {flex:1 1 0;width:0;min-width:66px;background:var(--paper);cursor:text}
+    .qdc-body .tool svg {display:none}
+    .qdc-body input[type=checkbox] { accent-color:var(--accent);margin:0 5px 0 0;vertical-align:middle }
+    .qdc-body label { cursor:pointer;white-space:nowrap }
+    .qdc-body button:disabled { opacity:.42;cursor:default }
+    .qdc-body button:hover:not(:disabled),.qdc-body a:hover { background:var(--hover) }
+    .qdc-body .tab { background:none;border:none;border-bottom:2px solid transparent;border-radius:0;
+      padding:10px 8px;color:var(--dim);max-width:300px;overflow:hidden;text-overflow:ellipsis;flex-shrink:0 }
+    .qdc-body .tab.selected { border-color:var(--accent);color:var(--accent) }
+    .qdc-body .good,.qdc-body a { color:var(--accent) }
+    .qdc-body .bad,.qdc-body .error { color:var(--error) }
+    .qdc-body .warn { color:var(--warn) }
+    .qdc-body .info { color:var(--info) }
+    .qdc-body .debug { color:var(--debug) }
+    .qdc-body .output { flex:1;min-height:0;margin:0;padding:14px 18px;overflow:auto;overflow-anchor:none;
+      font:14px/1.68 "Cascadia Mono",Consolas,"Microsoft YaHei",monospace;white-space:pre;tab-size:4;
+      color:inherit;user-select:text;cursor:text;background:var(--paper);overscroll-behavior:contain }
+    .qdc-body .wrapped { white-space:pre-wrap;overflow-wrap:anywhere }
+    .qdc-body .stream-line {display:inline-block;vertical-align:top}
+    .qdc-body .wrapped .stream-line {max-width:100%}
+    .qdc-body mark { background:#695118;color:#ffe8aa;border-radius:2px }
+    .qdc-body.light mark {background:#fff1ad;color:#624111}
+    .qdc-body mark.current { background:#ffce61;color:#191508;outline:1px solid #ffe1a1 }
+    .qdc-body .foot { border:0;border-top:1px solid var(--line);padding-block:7px }
+    .qdc-body .options { background:var(--secondary);padding-block:7px }
+    .qdc-body .note { background:var(--note);padding:10px 16px;color:var(--warn);max-height:40%;overflow:auto;flex-shrink:0 }
+    .qdc-body .note .row { display:flex;justify-content:flex-end;gap:8px }
+    .qdc-body .note pre { margin:5px 0;white-space:pre-wrap;overflow-wrap:anywhere }
+    @container (max-width:820px){.qdc-body .bar {padding:7px 9px;gap:5px}
+      .qdc-body button,.qdc-body select {padding:4px 6px}.qdc-body .output {padding:10px}}
+    @container (max-width:670px){
+      .qdc-body .tool span {display:none}.qdc-body .tool svg {display:block}
+      .qdc-body .tool {padding:6px}.qdc-body .tools {gap:4px}
+      .qdc-body .tools select {padding-inline:3px}.qdc-body .tools input {padding-inline:5px}}
+    @container (max-width:500px){
+      .qdc-body .tools {padding-inline:5px;gap:3px;font-size:12px}
+      .qdc-body .tools button {padding-inline:4px}
+      .qdc-body .tab {padding-inline:3px}}
+    `
+
+    const PAGE = 500
+    const severity = /\b(ERROR|FATAL|SEVERE|WARN(?:ING)?|INFO|DEBUG|TRACE)\b/i
+    function rowsOf(log, level, query) {
+      const rows = []
+      const pattern = query && new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'gi')
+      let kind = '', matches = 0
+      for (const line of log.split('\n')) {
+        const tag = severity.exec(line)?.[1].toUpperCase()
+        if (tag) kind = /ERROR|FATAL|SEVERE/.test(tag) ? 'error' : tag.startsWith('WARN') ? 'warn' : tag === 'INFO' ? 'info' : 'debug'
+        else if (!/^\s+|^Caused by:|^Suppressed:|^\.\.\./.test(line)) kind = ''
+        if (level && level !== kind) continue
+        const hits = []
+        if (pattern) for (const hit of line.matchAll(pattern)) hits.push(hit.index)
+        rows.push({ line, kind, hits, first: matches })
+        matches += hits.length
+      }
+      return { rows, matches }
+    }
+
+    function renderLine({ line, kind, hits, first }, current, size, i) {
+      const row = content => h(React.Fragment, { key: i }, line && h('span', { className: 'stream-line ' + kind }, content), '\n')
+      if (!hits.length) return row(line)
+      const parts = []
+      let from = 0
+      // Bound the number of marks even for a long unbroken line of repeated text.
+      const focus = current - first
+      const begin = focus >= 0 && focus < hits.length ? Math.max(0, focus - 128) : 0
+      for (let j = begin; j < Math.min(hits.length, begin + 256); j++) {
+        const pos = hits[j]
+        parts.push(line.slice(from, pos), h('mark', { key: j, className: first + j === current ? 'current' : '' }, line.slice(pos, pos + size)))
+        from = pos + size
+      }
+      parts.push(line.slice(from))
+      return row(parts)
+    }
+
+    const toolPaths = {
+      copy: 'M8 8h12v13H8z M16 5V3H4v13h1',
+      save: 'M12 3v12m-5-5 5 5 5-5M4 16v5h16v-5',
+      clear: 'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
+      restore: 'M3 4v6h6M3 10a9 9 0 1 1 2 8',
+    }
+    function tool(icon, label, onClick, disabled) {
+      return button(h(React.Fragment, null, h('span', null, label),
+        h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8,
+          strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: toolPaths[icon] }))),
+      onClick, 'tool', disabled, label)
+    }
+
+    function LogReader({ session, job, win, cleared, pending, actions, fontSize, setFontSize }) {
+      const [data, setData] = useState({})
+      const [failure, setFailure] = useState('')
+      const [query, setQuery] = useState('')
+      const [level, setLevel] = useState('')
+      const [startup, setStartup] = useState(false)
+      const [wrap, setWrap] = useState(true)
+      const [follow, setFollow] = useState(true)
+      const [index, setIndex] = useState(0)
+      const [page, setPage] = useState(0)
+      const [after, setAfter] = useState(cleared.get(job.run) || 0)
+      const [notice, setNotice] = useState('')
+      const output = useRef(null)
+      const reading = useRef(false)
+      const cursor = useRef()
+      const live = active(job)
+      useReveal(output, data, follow && !startup && !page, level)
+      React.useLayoutEffect(() => {
+        const el = output.current
+        const zoom = event => {
+          if (!event.ctrlKey || !event.deltaY) return
+          event.preventDefault()
+          event.stopPropagation()
+          setFontSize(size => Math.min(32, Math.max(10, size - Math.sign(event.deltaY))))
+        }
+        el.addEventListener('wheel', zoom, { passive: false, capture: true })
+        return () => el.removeEventListener('wheel', zoom, true)
+      }, [win, setFontSize])
+      React.useLayoutEffect(() => {
+        const el = output.current
+        if (follow) el.scrollTop = el.scrollHeight
+      }, [fontSize])
+      // Freeze the snapshot while reading history, so rotation cannot move the selected text.
+      useEffect(() => {
+        let disposed = false, timer
+        async function read() {
+          try {
+            const next = await request(session, 'logs', { id: job.id, run: job.run, detail: true, after, cursor: cursor.current })
+            if (disposed) return
+            if (!next.unchanged) {
+              cursor.current = next.cursor
+              setData(next)
+            }
+            setFailure('')
+          } catch (e) { if (!disposed) setFailure(e.message) }
+          if (!disposed && live && follow) timer = setTimeout(read, 900)
+        }
+        if (follow || cursor.current == null || !live) read()
+        return () => { disposed = true; clearTimeout(timer) }
+      }, [session, job.run, live, after, follow])
+      useEffect(() => {
+        if (!notice) return
+        const timer = setTimeout(() => setNotice(''), 2400)
+        return () => clearTimeout(timer)
+      }, [notice])
+      const text = startup ? data.startup : data.log
+      const { rows, matches } = React.useMemo(() => text ? rowsOf(text, level, query) : { rows: [], matches: 0 }, [text, level, query])
+      const maxPage = Math.max(0, Math.ceil(rows.length / PAGE) - 1)
+      const end = Math.max(0, rows.length - Math.min(page, maxPage) * PAGE)
+      const start = Math.max(0, end - PAGE)
+      const move = position => {
+        if (!matches) return
+        const next = (position + matches) % matches
+        const row = rows.findIndex(r => r.first + r.hits.length > next)
+        setFollow(false)
+        setPage(Math.floor((rows.length - 1 - row) / PAGE))
+        setIndex(next)
+      }
+      useEffect(() => {
+        if (query && matches) move(0)
+        else { setIndex(0); setPage(startup ? maxPage : 0) }
+      }, [query, level, startup, startup && maxPage])
+      React.useLayoutEffect(() => {
+        const box = output.current
+        if (!box) return
+        if (reading.current && !follow) { reading.current = false; return }
+        if (follow) box.scrollTop = box.scrollHeight
+        else {
+          const mark = box.querySelector('mark.current')
+          if (mark) mark.scrollIntoView({ block: 'center', inline: 'nearest' })
+          else box.scrollTop = 0
+        }
+      }, [follow, page, index, query, level, startup, wrap, win, follow ? data : null])
+      const latest = () => {
+        setStartup(false)
+        setPage(0)
+        setFollow(true)
+        if (output.current) output.current.scrollTop = output.current.scrollHeight
+      }
+      const reset = value => {
+        cleared.set(job.run, value)
+        setAfter(value)
+        setData({})
+        cursor.current = undefined
+        setQuery('')
+        setLevel('')
+        latest()
+      }
+      const contents = () => rows.map(r => r.line).join('\n')
+      const copy = async () => {
+        try {
+          await win.navigator.clipboard.writeText(contents())
+          setNotice(tr('已复制', 'Copied'))
+        } catch { setNotice(tr('复制失败，请手动选择日志', 'Copy denied. Select text instead.')) }
+      }
+      const save = () => {
+        const url = URL.createObjectURL(new Blob([contents()], { type: 'text/plain;charset=utf-8' }))
+        const a = win.document.createElement('a')
+        a.download = job.name.replace(/[^a-z0-9_.-]/gi, '_') + '-' + job.started + '.log'
+        a.href = url
+        a.click()
+        setTimeout(() => URL.revokeObjectURL(url), 15000)
+      }
+      const checkbox = (label, checked, change) => h('label', null,
+        h('input', { type: 'checkbox', checked, onChange: e => change(e.target.checked) }), label)
+      const turn = n => { setFollow(false); setPage(n) }
+      return h(React.Fragment, null,
+        h('div', { className: 'bar tools' },
+          h('select', { value: startup ? 'start' : 'live', 'aria-label': tr('日志范围', 'Log range'),
+            onChange: e => { if (e.target.value === 'start') { setStartup(true); setFollow(false) } else latest() } },
+            h('option', { value: 'live' }, tr('运行日志', 'Runtime')),
+            h('option', { value: 'start' }, tr('启动日志', 'Startup'))),
+          h('select', { value: level, 'aria-label': tr('日志级别', 'Log level'), onChange: e => setLevel(e.target.value) },
+            ['', 'error', 'warn', 'info', 'debug'].map(l => h('option', { key: l, value: l }, l.toUpperCase() || tr('全部级别', 'All levels')))),
+          h('input', { type: 'search', value: query, maxLength: 256, placeholder: tr('搜索日志', 'Search logs'),
+            onChange: e => setQuery(e.target.value),
+            onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); move(index + (e.shiftKey ? -1 : 1)) } } }),
+          query && h('span', { className: 'dim matches' }, matches ? (index + 1) + '/' + matches : '0/0'),
+          button('↑', () => move(index - 1), '', !matches, tr('上一个匹配', 'Previous match')),
+          button('↓', () => move(index + 1), '', !matches, tr('下一个匹配', 'Next match')),
+          tool('copy', tr('复制', 'Copy'), copy, !rows.length),
+          tool('save', tr('下载', 'Save'), save, !rows.length),
+          tool('clear', tr('清空显示', 'Clear view'), () => reset(data.cursor), !data.cursor || data.cursor === after),
+          after > 0 && tool('restore', tr('恢复', 'Restore'), () => reset(0))),
+        h('div', { className: 'bar options' },
+          checkbox(tr('自动换行', 'Wrap'), wrap, setWrap),
+          checkbox(tr('跟随输出', 'Follow'), follow, yes => yes ? latest() : setFollow(false)),
+          !follow && button(tr('回到最新', 'Latest'), latest, 'good'),
+          h('span', { className: 'grow dim', role: 'status' }, notice || (startup ? tr('本次启动的前 64K 字符', 'First 64K characters')
+            : data.truncated ? tr('仅显示最近 256K 字符，开头可切换到启动日志', 'Latest 256K characters. See Startup for the beginning.') : '')),
+          button(fontSize + 'px', () => setFontSize(14), 'dim', false, tr('Ctrl + 滚轮缩放，点击重置', 'Ctrl + wheel to zoom, click to reset')),
+          maxPage > 0 && button('‹', () => turn(page + 1), '', page >= maxPage, tr('上一页', 'Older')),
+          h('span', { className: 'dim' }, rows.length ? (start + 1) + '–' + end + ' / ' + rows.length : ''),
+          maxPage > 0 && button('›', () => turn(page - 1), '', !page, tr('下一页', 'Newer'))),
+        failure && h('div', { role: 'alert', className: 'note' }, failure),
+        pending,
+        h('pre', { ref: output, tabIndex: 0, style: { fontSize }, className: 'output' + (wrap ? ' wrapped' : ''),
+          onScroll: e => {
+            const el = e.currentTarget
+            if (follow && el.scrollHeight - el.scrollTop - el.clientHeight > 24) { reading.current = true; setFollow(false) }
+          } }, rows.length ? rows.slice(start, end).map((r, i) => renderLine(r, index, query.length, i))
+            : h('span', { className: 'dim' }, level ? tr('没有匹配的日志', 'No matching lines') : tr('暂无输出', 'No output yet'))),
+        actions)
+    }
+
+    function Elapsed({ job }) {
+      const [, update] = useState(0)
+      useEffect(() => {
+        if (job.ended) return
+        const timer = setInterval(() => update(n => n + 1), 1000)
+        return () => clearInterval(timer)
+      }, [job.ended])
+      const seconds = Math.floor(((job.ended || Date.now()) - job.started) / 1000)
+      return h('span', { className: 'dim' }, [Math.floor(seconds / 3600), Math.floor(seconds / 60) % 60, seconds % 60]
+        .map(n => String(n).padStart(2, '0')).join(':'))
+    }
+
+    function keepInView(el, left, top) {
+      el.style.left = Math.max(0, Math.min(innerWidth - el.offsetWidth, left)) + 'px'
+      el.style.top = Math.max(0, Math.min(innerHeight - el.offsetHeight, top)) + 'px'
+      el.style.right = 'auto'
+    }
+
+    function Console({ session, initial, catalog, selected, dismiss, win }) {
+      const [jobs, setJobs] = useState(initial)
+      const [id, select] = useState(selected)
+      const [full, setFull] = useState(false)
+      const [fontSize, setFontSize] = useState(14)
+      const scheme = useScheme()
+      const drag = useRef(null)
+      const bounds = useRef(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [confirm, setConfirm] = useState(null)
+      const paused = useRef(false)
+      const seq = useRef(0)
+      const dialog = useRef(null)
+      const cleared = useRef(new Map())
+      const detached = win !== window
+      const movable = !detached && !full
+      const job = jobs.find(j => j.id === id) || jobs[0]
+      const project = catalog?.projects.find(p => p.tasks.some(task => task.id === job?.id))
+      const task = project?.tasks.find(t => t.id === job?.id)
+      const working = active(job)
+      React.useLayoutEffect(() => {
+        if (!detached) {
+          const el = dialog.current
+          if (!movable) {
+            el.showModal()
+            return () => el.close()
+          }
+          el.show()
+          if (bounds.current) {
+            const { width, height, left, top } = bounds.current
+            Object.assign(el.style, { width: width + 'px', height: height + 'px' })
+            keepInView(el, left, top)
+          }
+          const fit = () => {
+            const rect = el.getBoundingClientRect()
+            keepInView(el, rect.left, rect.top)
+          }
+          const observer = new ResizeObserver(fit)
+          observer.observe(el)
+          window.addEventListener('resize', fit)
+          return () => {
+            observer.disconnect()
+            window.removeEventListener('resize', fit)
+            el.removeAttribute('style')
+            el.close()
+          }
+        }
+        const fullscreen = () => setFull(!!win.document.fullscreenElement)
+        win.document.addEventListener('fullscreenchange', fullscreen)
+        return () => win.document.removeEventListener('fullscreenchange', fullscreen)
+      }, [win, movable])
+      useEffect(() => {
+        let alive = true, timer
+        async function poll() {
+          if (!paused.current) {
+            const n = ++seq.current
+            try {
+              const next = await request(session, 'status')
+              if (alive && seq.current === n) setJobs(next.jobs)
+            } catch (e) { if (alive && seq.current === n) setError(e.message) }
+          }
+          if (alive) timer = setTimeout(poll, 1600)
+        }
+        poll()
+        return () => { alive = false; clearTimeout(timer) }
+      }, [session])
+      useEffect(() => {
+        setConfirm(null)
+        setError('')
+      }, [job?.run])
+      useEffect(() => {
+        if (detached) win.document.title = (job?.name || '') + ' · ' + tr('日志控制台', 'Log console')
+      }, [win, job?.name])
+      const execute = async action => {
+        if (paused.current || !job) return
+        paused.current = true
+        ++seq.current
+        setBusy(true)
+        setError('')
+        setConfirm(null)
+        try {
+          const next = await runService(session, action, task, job, catalog?.workspace)
+          setJobs(next.jobs)
+          changes.dispatchEvent(new CustomEvent('jobs', { detail: { session } }))
+        } catch (e) { setError(e.message) }
+        finally { paused.current = false; setBusy(false) }
+      }
+      const toggleFull = async () => {
+        if (detached) {
+          try {
+            if (win.document.fullscreenElement) await win.document.exitFullscreen()
+            else await win.document.documentElement.requestFullscreen()
+          } catch { setError(tr('请使用系统窗口的最大化按钮。', 'Use the system maximize button.')) }
+          return
+        }
+        if (movable) bounds.current = dialog.current.getBoundingClientRect()
+        setFull(!full)
+      }
+      const actions = job && h('div', { className: 'bar foot' },
+        h('strong', { className: working ? 'good' : 'dim' }, tr(...labels[job.state])),
+        h(Elapsed, { job }),
+        h('span', { className: 'grow dim', title: job.root + ' / ' + job.dir }, job.command),
+        working && job.links.map(url => h('a', { key: url, href: url, title: url, target: '_blank', rel: 'noopener noreferrer' },
+          tr('打开', 'Open') + ' :' + new URL(url).port + ' ↗')),
+        task && button(working ? tr('重启', 'Restart') : tr('启动', 'Start'), () => {
+          if (isTrusted(session, task)) execute(working ? 'restart' : 'start')
+          else setConfirm(job.run)
+        }, '', busy || job.state === 'stopping'),
+        working && button(tr('停止', 'Stop'), () => execute('stop'), 'bad', busy || job.state === 'stopping'))
+      const pending = job && task && confirm === job.run && h(Confirm, { project, task, root: catalog.root, busy,
+        cancel: () => setConfirm(null), submit: () => execute(working ? 'restart' : 'start') })
+      const body = h('div', { className: 'qdc-body ' + scheme + (detached ? ' popped' : ''),
+        onKeyDown: e => e.stopPropagation(), onPointerDown: e => e.stopPropagation() },
+        h('style', null, consoleCss),
+        h('div', { className: 'bar handle',
+          onPointerDown: e => {
+            if (!movable || e.button !== 0 || e.target.closest('button')) return
+            const rect = dialog.current.getBoundingClientRect()
+            drag.current = { x: e.clientX - rect.left, y: e.clientY - rect.top }
+            e.currentTarget.setPointerCapture(e.pointerId)
+          },
+          onPointerMove: e => {
+            if (movable && drag.current && e.currentTarget.hasPointerCapture(e.pointerId)) {
+              keepInView(dialog.current, e.clientX - drag.current.x, e.clientY - drag.current.y)
+            }
+          },
+          onLostPointerCapture: () => { drag.current = null },
+        },
+          h('strong', null, tr('日志控制台', 'Log console')),
+          h('span', { className: 'grow dim', title: job?.root }, job?.dir),
+          button(full ? tr('还原', 'Restore size') : tr('全屏', 'Maximize'), toggleFull),
+          button('✕', dismiss, '', false, tr('关闭控制台', 'Close console'))),
+        h('div', { className: 'bar tabs' }, jobs.map(j => button((active(j) ? '● ' : '○ ') + j.name + ' · ' + j.label,
+          () => select(j.id), 'tab' + (job === j ? ' selected' : ''), busy, j.dir + ' · ' + j.command))),
+        error && h('div', { className: 'note', role: 'alert' }, error, ' ', button('✕', () => setError(''), '', false, tr('知道了', 'Dismiss'))),
+        job ? h(LogReader, { key: job.run, session, job, win, cleared: cleared.current, pending, actions, fontSize, setFontSize })
+          : h('div', { className: 'note' }, tr('本次运行记录已失效。', 'Run no longer available.')))
+      return detached ? require('react-dom').createPortal(body, win.document.body)
+        : h('dialog', { className: 'qdc' + (full ? ' full' : movable ? ' float' : ''), ref: dialog,
+          'aria-label': tr('日志控制台', 'Log console'), onCancel: e => { e.preventDefault(); dismiss() } }, body)
+    }
+
+    // An independent React root keeps the viewer alive when the launcher closes.
+    const consoles = new Set()
+    function openConsole({ releaseLauncher, ...props }) {
+      // Keep window.open on the user gesture. Desktop hosts can refuse popups,
+      // in which case use the same console as a non-modal, resizable dialog.
+      let popup
+      try {
+        popup = window.open('about:blank', '_blank', 'popup,width=1180,height=760,resizable=yes')
+        if (popup && !popup.closed && popup.document.body) {
+          popup.document.body.style.margin = '0'
+          popup.document.documentElement.lang = document.documentElement.lang
+        } else popup = null
+      } catch { popup?.close(); popup = null }
+      const node = document.createElement('div')
+      const root = require('react-dom/client').createRoot(node)
+      document.body.appendChild(node)
+      const dismiss = () => {
+        if (!consoles.delete(dismiss)) return
+        window.removeEventListener('pagehide', dismiss)
+        popup?.removeEventListener('pagehide', dismiss)
+        root.unmount()
+        popup?.close()
+        node.remove()
+      }
+      consoles.add(dismiss)
+      window.addEventListener('pagehide', dismiss)
+      popup?.addEventListener('pagehide', dismiss)
+      root.render(h(Console, { ...props, dismiss, win: popup || window }))
+      releaseLauncher?.()
     }
 
     function Services({ session, close }) {
@@ -199,11 +720,8 @@ window.__ModuleLoader__.load({
         setBusy(id)
         setError('')
         try {
-          const next = await request(session, action, {
-            workspace: catalog?.workspace, id, run: job?.run, confirmed: item ? id : undefined,
-          })
+          const next = await runService(session, action, item, job, catalog?.workspace)
           if (item) {
-            if (item.remember) trusted.add(session + ':' + id)
             setRecent(id)
             try { localStorage.setItem('dsh-quick-dev:last:' + catalog.workspace, id) } catch {}
             reveal.current = next.jobs.find(j => j.id === id)?.run
@@ -222,7 +740,7 @@ window.__ModuleLoader__.load({
         }
       }
       const start = (task, project, job) => {
-        if (trusted.has(session + ':' + task.id)) exec(job ? 'restart' : 'start', task, job)
+        if (isTrusted(session, task)) exec(job ? 'restart' : 'start', task, job)
         else setConfirm({ task, project, job })
       }
       const ask = () => h(Confirm, { ...confirm, root: catalog.root, busy: !!busy, cancel: () => setConfirm(null),
@@ -244,6 +762,8 @@ window.__ModuleLoader__.load({
         return h('div', { className: 'row wrap', style: { justifyContent: 'flex-end' } },
           job && button(isOpen ? tr('收起', 'Hide') : tr('日志', 'Logs'),
             () => setLogs(isOpen ? null : job.run), 'link'),
+          job && button(tr('放大', 'Expand'), () => openConsole({ session, initial: jobs, selected: job.id, catalog, releaseLauncher: close }),
+            'link', false, tr('放大日志', 'Expand logs')),
           working && task && button('↻', () => start(task, project, job), '', !!waiting, tr('重启', 'Restart')),
           working ? button(tr('停止', 'Stop'), () => exec('stop', null, job), 'stop', !!waiting)
             : task && button(busy === task.id ? '…' : tr('▷ 启动', '▷ Run'), () => start(task, project), 'start', !!busy))
@@ -379,8 +899,11 @@ window.__ModuleLoader__.load({
     }
 
     return {
-      inject: ['slots'],
+      inject: ['slots', 'theme'],
       apply(ctx) {
+        theme = ctx.theme
+        ctx.on('theme/change', () => changes.dispatchEvent(new Event('scheme')))
+        ctx.effect(() => () => { for (const close of consoles) close() }, 'quick-dev: log consoles')
         for (const [name, mode, order] of [['conversation.composer.dock', 'dock', 3], ['conversation.session.panel.section', 'section', 30]]) {
           ctx.slots.inject(name, () => ctx.slots.register({
             name, order, id: 'quick-dev', label: () => tr('一键启动', 'Quick Dev'),

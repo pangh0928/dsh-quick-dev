@@ -11,6 +11,9 @@ const preferred = /^(?:dev|start|serve|server|preview|debug|watch|develop|local|
 const routine = /^(?:dev|start|serve|preview|debug|watch|develop|local|web|api|storybook)(?:$|[:.-])/i
 const unsafe = /(?:^|[:.-])(?:publish|deploy|release|install|uninstall|clean|reset|migrate|seed|prune|delete|prod|production)(?:$|[:.-])/i
 const priority = ['dev', 'start', 'serve', 'start:dev', 'debug', 'preview', 'watch']
+// Exclude direct native/C# tool invocations, including npm lifecycle hooks.
+// Script detection is a convenience filter, not a sandbox for arbitrary code.
+const nativeTool = /(?:^|[\s"'&|;()\\/])(?:dotnet|msbuild|csc|mcs|cmake|gcc|g\+\+|clang(?:\+\+|-cl)?|cl|cc|c\+\+)(?:\.exe)?(?=$|[\s"'&|;()])|\.(?:csproj|vcxproj|sln)(?=$|[\s"'&|;()])/i
 const digest = value => createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 32)
 const normalized = p => process.platform === 'win32' ? p.toLowerCase() : p
 export const samePath = (a, b) => normalized(path.resolve(a)) === normalized(path.resolve(b))
@@ -48,6 +51,7 @@ function nodeTasks(pkg, manager, add) {
   for (const key of names.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b))) {
     if (unsafe.test(key)) continue
     const hooks = ['pre' + key, key, 'post' + key].filter(k => typeof scripts[k] === 'string')
+    if (hooks.some(k => nativeTool.test(scripts[k]))) continue
     const preview = hooks.map(k => (hooks.length > 1 ? k + ': ' : '') + scripts[k]).join('\n')
     add('Node', key, manager, ['run', key], preview, preferred.test(key), routine.test(key) && preferred.test(key))
   }
@@ -118,14 +122,6 @@ async function inspect(dir, entries, inherited, platform, errors) {
     } else if (file !== 'pom.xml' && /org\.springframework\.boot/.test(config)) {
       add('Spring Boot', 'bootRun', wrapper('gradle', 'gradlew', 'gradlew.bat'), ['bootRun'])
       break
-    }
-  }
-  for (const file of files) {
-    if (!/^[\p{L}\p{N}_. -]+\.csproj$/iu.test(file)) continue
-    const project = await read(file)
-    if (/Microsoft\.NET\.Sdk\.Web|<OutputType>\s*(?:Win)?Exe\s*</i.test(project)) {
-      manifest = digest(project)
-      add('.NET', file, 'dotnet', ['run', '--project', './' + file])
     }
   }
   return { name, tasks, manager }

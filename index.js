@@ -86,7 +86,15 @@ async function bodyOf(req) {
   let body
   try { body = JSON.parse(Buffer.concat(chunks).toString()) } catch { throw new RunError('format', 400) }
   if (typeof body?.session !== 'string' || !/^[\w:@-]{1,200}$/.test(body.session)) throw new RunError('session', 400)
-  if (Object.keys(body).some(k => !['session', 'action', 'id', 'run', 'workspace', 'confirmed'].includes(k))) throw new RunError('format', 400)
+  const fields = ['session', 'action', 'id', 'run', 'workspace', 'confirmed']
+  if (body.action === 'logs') {
+    fields.push('detail', 'cursor', 'after')
+    if (body.detail !== undefined && typeof body.detail !== 'boolean') throw new RunError('format', 400)
+    for (const value of [body.cursor, body.after]) {
+      if (value !== undefined && (!Number.isSafeInteger(value) || value < 0)) throw new RunError('format', 400)
+    }
+  }
+  if (Object.keys(body).some(k => !fields.includes(k))) throw new RunError('format', 400)
   return body
 }
 
@@ -126,7 +134,7 @@ export function apply(ctx) {
     if (action === 'scan') return scan(session)
     if (action === 'status') return { jobs: runner.list(session) }
     if (typeof id !== 'string' || !/^[a-f0-9]{32}$/.test(id)) throw new RunError('format', 400)
-    if (action === 'logs') return runner.logs(session, id, run)
+    if (action === 'logs') return runner.logs(session, id, run, body)
     if (action === 'stop') await runner.stop(session, id, run)
     else if (action === 'start' || action === 'restart') {
       const catalog = scans.get(session)

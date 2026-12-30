@@ -56,12 +56,52 @@ export function localLinks(text) {
 }
 
 const active = job => ['running', 'stopping', 'stopFailed'].includes(job.state)
+const PREVIEW = 32 * 1024
+const STARTUP = 64 * 1024
+const RECENT = 256 * 1024
+
+// The offsets refer to the original, ANSI-stripped stream. A view can clear its
+// own output without dropping history from any other window.
+class Output {
+  start = ''
+  recent = ''
+  size = 0
+
+  append(chunk) {
+    this.size += chunk.length
+    const take = Math.min(STARTUP - this.start.length, chunk.length)
+    if (take) this.start += chunk.slice(0, take)
+    if (take < chunk.length) this.recent = (this.recent + chunk.slice(take)).slice(-RECENT)
+  }
+
+  tail(limit) {
+    if (this.recent.length >= limit) return this.recent.slice(-limit)
+    return this.start.slice(this.recent.length - limit) + this.recent
+  }
+
+  read({ detail, cursor, after = 0 } = {}) {
+    if (!detail) return { log: redact(this.tail(PREVIEW)), truncated: this.size > PREVIEW, cursor: this.size }
+    if (cursor === this.size) return { unchanged: true }
+    const offset = this.size - this.recent.length
+    const truncated = offset > Math.max(after, this.start.length)
+    // Redact before applying view offsets. A clear in the middle of TOKEN=...
+    // must not turn the next part of the value into an unmasked string.
+    const visible = (text, skip) => {
+      if (skip >= text.length) return ''
+      return redact(text).slice(skip > 0 ? redact(text.slice(0, skip)).length : 0)
+    }
+    const rotated = offset > this.start.length
+    const log = rotated ? visible(this.recent, after - offset) : visible(this.start + this.recent, after)
+    return { cursor: this.size, truncated, startup: this.recent.length ? visible(this.start, after) : log, log }
+  }
+}
+
 const keyFor = (session, id) => session + ':' + id
 const publicJob = job => ({
   id: job.task.id, run: job.run, name: job.name, dir: job.dir, root: job.root,
   command: job.task.command, label: job.task.label, state: job.state, started: job.started,
   ended: job.ended, code: job.code, links: job.links,
-  last: redact(job.tail.slice(-1024)).trim().split('\n').at(-1)?.slice(-180),
+  last: redact(job.output.tail(1024)).trim().split('\n').at(-1)?.slice(-180),
 })
 
 export class Runner {
@@ -83,9 +123,8 @@ export class Runner {
     return job
   }
 
-  logs(session, id, run) {
-    const job = this.job(session, id, run)
-    return { log: redact(job.tail), truncated: job.truncated }
+  logs(session, id, run, options) {
+    return this.job(session, id, run).output.read(options)
   }
 
   async stop(session, id, run) {
@@ -134,7 +173,7 @@ export class Runner {
         graceMs: 2000, env: { NO_COLOR: '1', FORCE_COLOR: '0', PYTHONUNBUFFERED: '1' },
       })
       const job = { task, session, root, handle, name: project.name, dir: project.dir, run: randomUUID(),
-        started: Date.now(), state: 'running', tail: '', links: [], truncated: false }
+        started: Date.now(), state: 'running', output: new Output(), links: [] }
       this.jobs.delete(key)
       this.jobs.set(key, job)
       for (const [oldKey, old] of this.jobs) {
@@ -143,11 +182,9 @@ export class Runner {
       }
       const append = text => {
         const line = stripVTControlCharacters(String(text)).replace(/\r\n?/g, '\n')
-        const combined = job.tail + line
-        if (combined.length > 32768) job.truncated = true
-        job.tail = combined.slice(-32768)
+        job.output.append(line)
         if (active(job) && job.links.length < 4 && /https?:|:\d+/.test(line)) {
-          job.links = [...new Set([...job.links, ...localLinks(job.tail.slice(-4096))])].slice(0, 4)
+          job.links = [...new Set([...job.links, ...localLinks(job.output.tail(4096))])].slice(0, 4)
         }
       }
       for (const stream of [handle.stdout, handle.stderr]) {
