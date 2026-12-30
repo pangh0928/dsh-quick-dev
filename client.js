@@ -190,10 +190,14 @@ window.__ModuleLoader__.load({
       min-width:min(440px,96vw);min-height:min(380px,94vh);max-width:100vw;max-height:100vh;resize:both }
     .qdc.float .handle { cursor:move;touch-action:none;user-select:none }
     .qdc.float .foot { padding-right:22px }
-    .qdc-body { color-scheme:dark;display:flex;flex-direction:column;height:100%;background:var(--paper);color:#e0e7ef;
-      container-type:inline-size;--paper:#10161e;--bar:#18212e;--secondary:#141c27;--control:#202c3b;--edge:#354357;
-      --hover:#304057;--error:#ff9296;--warn:#ffca75;--info:#84dfb1;--debug:#aebfd6;--note:#3c3021;
-      font:13px/1.55 system-ui,"Microsoft YaHei",sans-serif;text-align:left;--line:#293444;--dim:#9eafc4;--accent:#6fe3bf }
+    .qdc-body { color-scheme:dark;position:relative;display:flex;flex-direction:column;height:100%;background:var(--paper);
+      color:var(--dsw-alias-label-primary,#f9fafb);container-type:inline-size;
+      --paper:var(--dsw-alias-bg-base,#151517);--bar:var(--dsw-alias-bg-layer-1,#232324);
+      --secondary:var(--dsw-alias-bg-base,#151517);--control:var(--dsw-alias-bg-layer-2,#2c2c2e);
+      --edge:var(--dsw-alias-border-l3,rgba(255,255,255,.16));--hover:var(--dsw-alias-interactive-bg-hover-solid,#353638);
+      --error:#ff9296;--warn:#ffca75;--info:#84dfb1;--debug:#aebfd6;--note:#3c3021;
+      font:13px/1.55 system-ui,"Microsoft YaHei",sans-serif;text-align:left;
+      --line:var(--dsw-alias-border-l2,rgba(255,255,255,.12));--dim:var(--dsw-alias-label-tertiary,#adb2b8);--accent:#6fe3bf }
     .qdc-body.light {color-scheme:light;color:#1a293c;--paper:#fff;--bar:#f6f8fb;--secondary:#fcfdff;--control:#fff;
       --edge:#cdd6e1;--hover:#e7eef6;--error:#b52232;--warn:#924b04;--info:#087150;--debug:#53647b;--note:#fff3db;
       --line:#dce4ec;--dim:#56667b;--accent:#007358}
@@ -202,6 +206,23 @@ window.__ModuleLoader__.load({
     .qdc-body .bar {display:flex;flex-flow:row nowrap;flex:none;align-items:center;gap:7px;padding:10px 16px;
       white-space:nowrap;overflow-x:auto;scrollbar-width:thin;background:var(--bar);border-bottom:1px solid var(--line)}
     .qdc-body .bar > :not(.grow):not(input) {flex:none}
+    .qdc-body .select {position:relative;flex:none}
+    .qdc-body .select-trigger {display:inline-flex;align-items:center;justify-content:space-between;gap:8px;min-width:0;
+      padding:5px 8px 5px 10px;line-height:19px;white-space:nowrap}
+    .qdc-body .select-trigger svg {flex:none;opacity:.72;transition:transform .14s ease}
+    .qdc-body .select.open .select-trigger {background:var(--hover);border-color:color-mix(in srgb,var(--accent) 45%,var(--edge))}
+    .qdc-body .select.open .select-trigger svg {transform:rotate(180deg)}
+    .qdc-body .select-menu {position:absolute;z-index:10;box-sizing:border-box;max-width:calc(100% - 16px);padding:4px;
+      display:flex;flex-direction:column;gap:2px;background:var(--bar);border:1px solid var(--edge);border-radius:9px;
+      box-shadow:0 12px 30px rgba(0,0,0,.38)}
+    .qdc-body.light .select-menu {box-shadow:0 10px 26px rgba(21,36,56,.16)}
+    .qdc-body .select-option {display:flex;align-items:center;justify-content:space-between;gap:12px;width:100%;margin:0;
+      padding:6px 8px;border:0;border-radius:5px;background:transparent;color:inherit;font:inherit;line-height:19px;text-align:left}
+    .qdc-body .select-option:hover,.qdc-body .select-option[data-active="true"] {background:var(--hover)}
+    .qdc-body .select-option:focus {outline:none}
+    .qdc-body .select-option[aria-selected="true"] {color:var(--accent);font-weight:600}
+    .qdc-body .select-option .check {width:12px;flex:none;opacity:0;font-size:11px}
+    .qdc-body .select-option[aria-selected="true"] .check {opacity:1}
     .qdc-body .tabs {padding:0 16px;gap:12px;background:var(--secondary)}
     .qdc-body .grow { flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis }
     .qdc-body .dim { color:var(--dim);font-size:12px }
@@ -241,7 +262,7 @@ window.__ModuleLoader__.load({
     @container (max-width:670px){
       .qdc-body .tool span {display:none}.qdc-body .tool svg {display:block}
       .qdc-body .tool {padding:6px}.qdc-body .tools {gap:4px}
-      .qdc-body .tools select {padding-inline:3px}.qdc-body .tools input {padding-inline:5px}}
+      .qdc-body .tools .select-trigger {padding-inline:6px;gap:4px}.qdc-body .tools input {padding-inline:5px}}
     @container (max-width:500px){
       .qdc-body .tools {padding-inline:5px;gap:3px;font-size:12px}
       .qdc-body .tools button {padding-inline:4px}
@@ -295,6 +316,90 @@ window.__ModuleLoader__.load({
         h('svg', { width: 15, height: 15, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor', strokeWidth: 1.8,
           strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: toolPaths[icon] }))),
       onClick, 'tool', disabled, label)
+    }
+
+    function Select({ value, options, label, onChange, win }) {
+      const [open, setOpen] = useState(false)
+      const [active, setActive] = useState(0)
+      const [position, setPosition] = useState({ left: 8, top: 0, minWidth: 0 })
+      const id = React.useId()
+      const wrap = useRef(null)
+      const trigger = useRef(null)
+      const menu = useRef(null)
+      const selected = Math.max(0, options.findIndex(option => option.value === value))
+      const current = options[selected] || options[0]
+      const close = focusTrigger => {
+        setOpen(false)
+        setActive(selected)
+        if (focusTrigger) trigger.current?.focus()
+      }
+      const openAt = index => {
+        const node = wrap.current
+        if (!node || !win) return
+        const rect = trigger.current.getBoundingClientRect()
+        const frame = (node.closest('.qdc-body') || win.document.body).getBoundingClientRect()
+        setPosition({
+          left: Math.max(8, Math.min(rect.left - frame.left, frame.width - Math.max(rect.width, 140) - 8)),
+          top: rect.bottom - frame.top + 5,
+          minWidth: rect.width,
+        })
+        setActive(Math.max(0, Math.min(options.length - 1, index)))
+        setOpen(true)
+      }
+      useEffect(() => {
+        if (!open || !win) return
+        const doc = win.document
+        const outside = event => {
+          if (!wrap.current?.contains(event.target) && !menu.current?.contains(event.target)) close(false)
+        }
+        const resized = () => close(false)
+        doc.addEventListener('pointerdown', outside, true)
+        win.addEventListener('resize', resized)
+        return () => {
+          doc.removeEventListener('pointerdown', outside, true)
+          win.removeEventListener('resize', resized)
+        }
+      }, [open, win, selected])
+      useEffect(() => {
+        if (!open) return
+        menu.current?.querySelector('[data-active="true"]')?.focus()
+      }, [open, active])
+      const move = step => setActive(index => (index + step + options.length) % options.length)
+      const choose = index => {
+        const option = options[index]
+        if (option) onChange(option.value)
+        setOpen(false)
+        trigger.current?.focus()
+      }
+      const keys = event => {
+        if (event.key === 'ArrowDown') { event.preventDefault(); move(1) }
+        else if (event.key === 'ArrowUp') { event.preventDefault(); move(-1) }
+        else if (event.key === 'Home') { event.preventDefault(); setActive(0) }
+        else if (event.key === 'End') { event.preventDefault(); setActive(options.length - 1) }
+        else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); close(true) }
+        else if (event.key === 'Tab') close(false)
+      }
+      const target = open && wrap.current ? wrap.current.closest('.qdc-body') : null
+      const list = h('div', { ref: menu, id, className: 'select-menu', role: 'listbox', 'aria-label': label,
+        style: { left: position.left + 'px', top: position.top + 'px', minWidth: position.minWidth + 'px' }, onKeyDown: keys },
+        options.map((option, index) => h('button', { key: option.value, type: 'button', role: 'option', 'aria-selected': option.value === value,
+          tabIndex: index === active ? 0 : -1, 'data-active': index === active, className: 'select-option',
+          onClick: () => choose(index), onMouseEnter: () => setActive(index) },
+          h('span', null, option.label), h('span', { className: 'check', 'aria-hidden': true }, '✓'))))
+      return h('div', { ref: wrap, className: 'select' + (open ? ' open' : ''),
+        onBlur: event => {
+          if (open && !wrap.current?.contains(event.relatedTarget) && !menu.current?.contains(event.relatedTarget)) close(false)
+        } },
+        h('button', { ref: trigger, type: 'button', className: 'select-trigger', 'aria-haspopup': 'listbox', 'aria-expanded': open,
+          'aria-controls': open ? id : undefined, 'aria-label': label,
+          onClick: () => open ? close(false) : openAt(selected),
+          onKeyDown: event => {
+            if (event.key === 'ArrowDown' || event.key === 'ArrowUp') { event.preventDefault(); openAt(selected) }
+            else if (event.key === 'Escape' && open) { event.preventDefault(); event.stopPropagation(); close(false) }
+          } },
+          h('span', null, current?.label), h('svg', { width: 11, height: 11, viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
+            strokeWidth: 2, strokeLinecap: 'round', strokeLinejoin: 'round', 'aria-hidden': true }, h('path', { d: 'm6 9 6 6 6-6' }))),
+        target && require('react-dom').createPortal(list, target))
     }
 
     function LogReader({ session, job, win, cleared, pending, actions, fontSize, setFontSize }) {
@@ -415,12 +520,12 @@ window.__ModuleLoader__.load({
       const turn = n => { setFollow(false); setPage(n) }
       return h(React.Fragment, null,
         h('div', { className: 'bar tools' },
-          h('select', { value: startup ? 'start' : 'live', 'aria-label': tr('日志范围', 'Log range'),
-            onChange: e => { if (e.target.value === 'start') { setStartup(true); setFollow(false) } else latest() } },
-            h('option', { value: 'live' }, tr('运行日志', 'Runtime')),
-            h('option', { value: 'start' }, tr('启动日志', 'Startup'))),
-          h('select', { value: level, 'aria-label': tr('日志级别', 'Log level'), onChange: e => setLevel(e.target.value) },
-            ['', 'error', 'warn', 'info', 'debug'].map(l => h('option', { key: l, value: l }, l.toUpperCase() || tr('全部级别', 'All levels')))),
+          h(Select, { value: startup ? 'start' : 'live', label: tr('日志范围', 'Log range'), win,
+            options: [{ value: 'live', label: tr('运行日志', 'Runtime') }, { value: 'start', label: tr('启动日志', 'Startup') }],
+            onChange: next => { if (next === 'start') { setStartup(true); setFollow(false) } else latest() } }),
+          h(Select, { value: level, label: tr('日志级别', 'Log level'), win,
+            options: ['', 'error', 'warn', 'info', 'debug'].map(l => ({ value: l, label: l.toUpperCase() || tr('全部级别', 'All levels') })),
+            onChange: next => setLevel(next) }),
           h('input', { type: 'search', value: query, maxLength: 256, placeholder: tr('搜索日志', 'Search logs'),
             onChange: e => setQuery(e.target.value),
             onKeyDown: e => { if (e.key === 'Enter') { e.preventDefault(); move(index + (e.shiftKey ? -1 : 1)) } } }),
